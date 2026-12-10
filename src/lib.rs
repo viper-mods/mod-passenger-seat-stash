@@ -1,4 +1,4 @@
-//! Passenger Seat Stash (`viper_passenger_seat_stash` v0.2.4): a trunk for vehicles that have none.
+//! Passenger Seat Stash (`viper_passenger_seat_stash` v0.2.6): a trunk for vehicles that have none.
 //! - **Cars (front passenger seat, works like a trunk)**: change into saved outfits `#1..#3`, stash the
 //!   weapon in hand, or **Store All Big Guns** (rifles, shotguns, snipers, machine guns, launchers:
 //!   the long guns that take a weapon-wheel slot and can't be concealed), and take any one back.
@@ -14,9 +14,19 @@
 //! ## Default Hotkeys (rebindable in VIper Launcher → Key Bindings or `mods/viper_passenger_seat_stash.toml`)
 //! - **Mod Menu**: auto-assigned free `F5`–`F12` key by VIper Launcher (`m.mod_menu(...)`)
 //! - **`seat_stash_quick`** (`Numpad3`): opens the same menu (never stashes or cleans up by itself)
-//! - **`inventory_anywhere`** (`Numpad9`): opens **Inventory Anywhere**, the trunk without a vehicle:
-//!   wear or save outfits `#1..#3` and store / take back weapons anywhere. Its weapons are kept
-//!   across game sessions (the seat and straps are not).
+//! - **`inventory_anywhere`** (`Numpad9`): opens **Quick Inventory** (`quick.rs`), the Inventory
+//!   Anywhere picker, without the VIper menu: browse every weapon you carry or stored, draw or take
+//!   one back, or wear outfit `#1..#3`. Stored weapons are kept across game sessions (the seat and
+//!   straps are not). Storing and saving outfits are also on the menu's Inventory page.
+//! - **Controller**: hold **LB** (the game's weapon wheel opens as usual) and press **LT / RT**:
+//!   Quick Inventory opens and steps through the weapons; D-pad Up/Down switches to the outfit row;
+//!   let go of LB to use what is shown, B cancels, X stores the weapon in hand. An LB hold without
+//!   a trigger is the game's own wheel, and an LB tap stays the game's holster / draw.
+//!   `[mod] quick_controller`, `quick_hold_button`, `quick_swap_triggers` change it.
+//!
+//! The game's own vehicle-inventory menu can't be opened on foot: its control
+//! (`INPUT_OPEN_VEHICLE_TRUNK_MENU`, on LB) is handled in game code that needs a vehicle; the game
+//! runs no script for it.
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(test, allow(dead_code))]
@@ -46,6 +56,7 @@ use viper_rt::math::Vec3;
 use viper_rt::sys;
 
 mod hotkeys;
+mod quick;
 
 #[cfg(not(test))]
 viper::register!(register);
@@ -54,7 +65,7 @@ viper::register!(register);
 // Constants & Verified GTA VI Engine Offsets
 // ---------------------------------------------------------------------------
 
-const MOD_VERSION: &str = "0.2.5";
+const MOD_VERSION: &str = "0.2.6";
 
 const JASON_MODEL: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
 const LUCIA_MODEL: Model = Model::from_hash(0x6B13_B6B4_3F95_9856);
@@ -1047,6 +1058,17 @@ fn seed_missing_keybindings_toml(existing: &str) -> Option<String> {
             changed = true;
         }
     }
+    // Quick Inventory's controller settings, written once so players can find them.
+    for (key, default) in [
+        ("mod.quick_controller", "true"),
+        ("mod.quick_hold_button", "LB"),
+        ("mod.quick_swap_triggers", "false"),
+    ] {
+        if cfg.get(key).is_none() {
+            cfg.set(key, default);
+            changed = true;
+        }
+    }
     changed.then(|| cfg.to_toml())
 }
 
@@ -1460,9 +1482,11 @@ struct StashState {
     watcher: Option<TaskId>,
     /// Inventory Anywhere: weapons kept off the player, reachable anywhere (persisted).
     anywhere: Vec<StashedWeapon>,
-    /// The Inventory Anywhere key asked for the menu: open it on that page.
+    /// The menu's Inventory row asked for the menu on that page.
     open_anywhere: bool,
     menu_open: bool,
+    /// Quick Inventory (the picker on LB + LT/RT and on the `inventory_anywhere` key).
+    quick: QuickRt,
 }
 
 impl Default for StashState {
@@ -1494,6 +1518,7 @@ impl Default for StashState {
             anywhere: Vec::new(),
             open_anywhere: false,
             menu_open: false,
+            quick: QuickRt::default(),
         }
     }
 }
@@ -2631,17 +2656,448 @@ fn action_anywhere_take(g: &Game<'_>, state: &Rc<RefCell<StashState>>, idx: usiz
     Ok(())
 }
 
-/// `inventory_anywhere`: opens the menu straight on the Inventory Anywhere page.
-fn action_open_anywhere(g: &Game<'_>, state: &Rc<RefCell<StashState>>) -> Result<()> {
-    {
-        let mut st = state.borrow_mut();
-        if st.menu_open {
-            return Ok(());
+// ---------------------------------------------------------------------------
+// Quick Inventory: the Inventory Anywhere picker on the controller (hold LB + LT/RT) and on the
+// `inventory_anywhere` key (Num 9), without the VIper menu. Logic in `quick.rs`.
+// ---------------------------------------------------------------------------
+
+/// The game's control on the pad's LB (on foot it opens the weapon wheel on a hold; a tap holsters
+/// or draws). Seen held for the whole LB hold, even while the wheel is up (live, 2026-12-10).
+const CTRL_LB_ON_FOOT: viper::controls::Control = viper::control!("INPUT_OPEN_VEHICLE_TRUNK_MENU");
+/// Game controls blocked while the keyboard picker is open (for players on a controller).
+const QUICK_BLOCKED: &[viper::controls::Control] = &[
+    viper::controls::AIM,
+    viper::controls::ATTACK,
+    viper::controls::RELOAD,
+    viper::controls::JUMP,
+    viper::controls::ENTER,
+    viper::control!("INPUT_SELECT_WEAPON"),
+    viper::control!("INPUT_OPEN_WHEEL_MENU"),
+    viper::control!("INPUT_OPEN_VEHICLE_TRUNK_MENU"),
+];
+const TRIGGER_DOWN: u8 = 100;
+/// After the hold button is let go the game's wheel closes (and may draw what it pointed at);
+/// draw the pick a moment later so it wins.
+const QUICK_DRAW_AFTER_HOLD_MS: u64 = 300;
+const QUICK_TEXT_REFRESH_MS: u64 = 3_000;
+const QUICK_REBUILD_AFTER_STORE_MS: u64 = 700;
+
+struct QuickRt {
+    controller: bool,
+    hold_bit: u16,
+    swap_triggers: bool,
+    test_input: bool,
+    open: Option<quick::Quick>,
+    edges: quick::PadEdges,
+    prev: quick::PadSample,
+    keys: viper_rt::keys::KeyPresses,
+    text: String,
+    text_ms: u64,
+    rebuild_at: Option<u64>,
+    /// Test input's simulated hold-button state.
+    test_hold: bool,
+    timer: Option<TaskId>,
+}
+
+impl Default for QuickRt {
+    fn default() -> Self {
+        Self {
+            controller: true,
+            hold_bit: viper::pad::BTN_LB,
+            swap_triggers: false,
+            test_input: false,
+            open: None,
+            edges: quick::PadEdges::default(),
+            prev: quick::PadSample::default(),
+            keys: viper_rt::keys::KeyPresses::new(),
+            text: String::new(),
+            text_ms: 0,
+            rebuild_at: None,
+            test_hold: false,
+            timer: None,
         }
-        st.open_anywhere = true;
     }
-    g.open_menu();
+}
+
+/// Every weapon the player carries (wheel order), then every weapon in Inventory Anywhere.
+fn quick_weapons(g: &Game<'_>, state: &Rc<RefCell<StashState>>) -> Vec<quick::Entry> {
+    let Ok(me) = g.player() else {
+        return Vec::new();
+    };
+    ensure_anywhere_names(g, state);
+    let in_hand = me.weapon_in_hand().ok().flatten().map(|w| w.hash());
+    let mut out = Vec::new();
+    let mut st = state.borrow_mut();
+    for wm in g.weapons() {
+        let w = wm.weapon;
+        if w == viper::weapons::HANDS || w == viper::weapons::UNARMED || !me.has_weapon(w).unwrap_or(false) {
+            continue;
+        }
+        let (name, _) = st.weapon_info(g, w);
+        out.push(quick::Entry {
+            hash: w.hash(),
+            name,
+            ammo: me.ammo(w).unwrap_or(0),
+            stored: None,
+            in_hand: in_hand == Some(w.hash()),
+        });
+    }
+    for (i, w) in st.anywhere.iter().enumerate() {
+        out.push(quick::Entry { hash: w.hash, name: w.name.clone(), ammo: w.ammo, stored: Some(i), in_hand: false });
+    }
+    out
+}
+
+/// Whether the picker may open now: on foot, alive, no menu open.
+fn quick_can_open(g: &Game<'_>, state: &Rc<RefCell<StashState>>) -> bool {
+    if state.borrow().menu_open || viper::host::any_menu_blocking() {
+        return false;
+    }
+    let Ok(me) = g.player() else {
+        return false;
+    };
+    let on_foot = matches!(me.vehicle(), Ok(None));
+    let alive = me.death_state().map(|d| !d.is_dead()).unwrap_or(false);
+    on_foot && alive
+}
+
+fn quick_open(g: &Game<'_>, state: &Rc<RefCell<StashState>>, mode: quick::Mode, sample: quick::PadSample) {
+    let weapons = quick_weapons(g, state);
+    let n = weapons.len();
+    let mut st = state.borrow_mut();
+    st.quick.open = Some(quick::Quick::new(mode, weapons));
+    st.quick.edges.sync(sample);
+    let table = viper_rt::keys::read_game_keyboard();
+    st.quick.keys.sync(&table);
+    st.quick.text.clear();
+    st.quick.rebuild_at = None;
+    viper::log!("passenger-seat-stash: Quick Inventory open ({mode:?}, {n} weapons)");
+}
+
+fn quick_close(g: &Game<'_>, state: &Rc<RefCell<StashState>>) {
+    let was = state.borrow_mut().quick.open.take();
+    if was.is_some() {
+        let _ = g.clear_help_text();
+        state.borrow_mut().quick.text.clear();
+    }
+}
+
+/// Uses what the picker shows. `after_hold`: the hold button was just let go (the game's wheel is
+/// closing), so the draw waits a moment.
+fn quick_use(g: &Game<'_>, state: &Rc<RefCell<StashState>>, pick: quick::Pick, after_hold: bool) -> Result<()> {
+    viper::log!("passenger-seat-stash: Quick Inventory use {pick:?} (after hold: {after_hold})");
+    let delay = if after_hold { QUICK_DRAW_AFTER_HOLD_MS } else { 50 };
+    let draw_later = |g: &Game<'_>, hash: u32, ms: u64| {
+        g.after(ms, move |g| {
+            let me = g.player()?;
+            if me.has_weapon(Weapon::from_hash(hash)).unwrap_or(false) {
+                me.select_weapon(Weapon::from_hash(hash))?;
+            }
+            Ok(())
+        });
+    };
+    match pick {
+        quick::Pick::Draw(hash) => {
+            draw_later(g, hash, delay);
+            let name = state.borrow_mut().weapon_info(g, Weapon::from_hash(hash)).0;
+            let _ = g.notify(&format!("Drew {name}"));
+        }
+        quick::Pick::Take { index, hash } => {
+            let idx = {
+                let st = state.borrow();
+                if st.anywhere.get(index).is_some_and(|w| w.hash == hash) {
+                    Some(index)
+                } else {
+                    st.anywhere.iter().rposition(|w| w.hash == hash)
+                }
+            };
+            let Some(idx) = idx else {
+                let _ = g.notify("That weapon is no longer stored.");
+                return Ok(());
+            };
+            let before = state.borrow().anywhere.len();
+            action_anywhere_take(g, state, idx)?;
+            if state.borrow().anywhere.len() < before {
+                draw_later(g, hash, delay + 150);
+            }
+        }
+        quick::Pick::Outfit(slot) => wear_saved_outfit(g, state, slot, "from Quick Inventory")?,
+    }
     Ok(())
+}
+
+/// Handles one picker input; returns `true` when the picker closed.
+fn quick_input(g: &Game<'_>, state: &Rc<RefCell<StashState>>, input: quick::Input) -> bool {
+    let out = match state.borrow_mut().quick.open.as_mut() {
+        Some(q) => q.input(input),
+        None => return true,
+    };
+    match out {
+        quick::Outcome::Nothing | quick::Outcome::Redraw => false,
+        quick::Outcome::Close => {
+            quick_close(g, state);
+            true
+        }
+        quick::Outcome::Use(p) => {
+            quick_close(g, state);
+            if let Err(e) = quick_use(g, state, p, false) {
+                viper::log!("passenger-seat-stash: Quick Inventory use failed: {e:?}");
+            }
+            true
+        }
+        quick::Outcome::Store => {
+            if let Err(e) = action_anywhere_stash_in_hand(g, state) {
+                viper::log!("passenger-seat-stash: Quick Inventory store failed: {e:?}");
+            }
+            let w = quick_weapons(g, state);
+            let mut st = state.borrow_mut();
+            if let Some(q) = st.quick.open.as_mut() {
+                q.set_weapons(w);
+            }
+            st.quick.rebuild_at = Some(g.now_ms() + QUICK_REBUILD_AFTER_STORE_MS);
+            false
+        }
+    }
+}
+
+/// The hold button was let go in hold mode.
+fn quick_release(g: &Game<'_>, state: &Rc<RefCell<StashState>>) {
+    let out = match state.borrow().quick.open.as_ref() {
+        Some(q) => q.release(),
+        None => return,
+    };
+    match out {
+        quick::Outcome::Use(p) => {
+            quick_close(g, state);
+            if let Err(e) = quick_use(g, state, p, true) {
+                viper::log!("passenger-seat-stash: Quick Inventory use failed: {e:?}");
+            }
+        }
+        quick::Outcome::Close => quick_close(g, state),
+        _ => {}
+    }
+}
+
+/// One controller sample (real controller through XInput, plus the game's LB control on foot).
+fn quick_pad_sample(g: &Game<'_>, rt: &QuickRt) -> quick::PadSample {
+    let pad = viper::pad::read_game_pad(g.now_ms());
+    let b = pad.buttons;
+    let mut hold = b & rt.hold_bit != 0 || rt.test_hold;
+    if rt.hold_bit == viper::pad::BTN_LB && !hold {
+        hold = viper::controls::pressed(g, CTRL_LB_ON_FOOT);
+    }
+    let (mut lt, mut rtr) = (pad.left_trigger >= TRIGGER_DOWN, pad.right_trigger >= TRIGGER_DOWN);
+    if rt.swap_triggers {
+        core::mem::swap(&mut lt, &mut rtr);
+    }
+    quick::PadSample {
+        hold,
+        lt,
+        rt: rtr,
+        up: b & viper::pad::BTN_DPAD_UP != 0,
+        down: b & viper::pad::BTN_DPAD_DOWN != 0,
+        a: b & viper::pad::BTN_A != 0,
+        b: b & viper::pad::BTN_B != 0,
+        x: b & viper::pad::BTN_X != 0,
+    }
+}
+
+/// Keyboard presses while the picker is open in toggle mode.
+fn quick_key_inputs(g: &Game<'_>, rt: &mut QuickRt) -> Vec<quick::Input> {
+    use quick::Input as I;
+    let table = viper_rt::keys::read_game_keyboard();
+    rt.keys
+        .poll(&table, g.now_ms())
+        .into_iter()
+        .filter_map(|k| {
+            Some(match k {
+                Key::Left | Key::A | Key::Q => I::Prev,
+                Key::Right | Key::D | Key::E => I::Next,
+                Key::Up | Key::W => I::Up,
+                Key::Down | Key::S => I::Down,
+                Key::Enter | Key::Space | Key::F => I::Confirm,
+                Key::Backspace => I::Cancel,
+                Key::X => I::Store,
+                _ => return None,
+            })
+        })
+        .collect()
+}
+
+/// Off-by-default test hook (`quick_test_input = true`): reads and deletes
+/// `mods\viper_passenger_seat_stash.quicktest` (tokens: open close hold release lt rt up down a b x).
+fn quick_test_tokens() -> Vec<quick::TestToken> {
+    let dir = sys::exe_dir();
+    if dir.is_empty() {
+        return Vec::new();
+    }
+    let path = sys::WidePath::join(&[&dir], "mods\\viper_passenger_seat_stash.quicktest");
+    let Some(bytes) = sys::read_file(&path, 4096) else {
+        return Vec::new();
+    };
+    let _ = sys::delete_file(&path);
+    quick::parse_test_tokens(&String::from_utf8_lossy(&bytes))
+}
+
+/// The help-box text, redrawn when it changes (and now and then, in case the game cleared it).
+fn quick_draw(g: &Game<'_>, state: &Rc<RefCell<StashState>>) {
+    let now = g.now_ms();
+    let mut st = state.borrow_mut();
+    let outfits: Vec<Option<usize>> = (0..quick::OUTFIT_SLOTS).map(|i| st.saved_outfit(i).map(|o| o.items.len())).collect();
+    let label = quick::hold_label(st.quick.hold_bit);
+    let Some(text) = st.quick.open.as_ref().map(|q| q.text(&outfits, label)) else {
+        return;
+    };
+    if text != st.quick.text || now.saturating_sub(st.quick.text_ms) >= QUICK_TEXT_REFRESH_MS {
+        if st.quick.test_input && text != st.quick.text {
+            viper::log!("passenger-seat-stash: quicktest shows {}", text.replace('\n', " | "));
+        }
+        let _ = g.help_text_until_cleared(&text);
+        st.quick.text = text;
+        st.quick.text_ms = now;
+    }
+}
+
+/// Runs on every hook call: watches the controller, feeds the picker, draws it.
+fn quick_tick(g: &Game<'_>, state: &Rc<RefCell<StashState>>) {
+    use quick::{Mode, PadEvent, TestToken};
+    let now = g.now_ms();
+    let (controller, test_input, mode) = {
+        let st = state.borrow();
+        (st.quick.controller, st.quick.test_input, st.quick.open.as_ref().map(|q| q.mode))
+    };
+
+    // Test input (off unless enabled).
+    if test_input {
+        for t in quick_test_tokens() {
+            viper::log!("passenger-seat-stash: quicktest {t:?}");
+            match t {
+                TestToken::Open => {
+                    if state.borrow().quick.open.is_none() && quick_can_open(g, state) {
+                        let s = quick_pad_sample(g, &state.borrow().quick);
+                        quick_open(g, state, Mode::Toggle, s);
+                    }
+                }
+                TestToken::Close => quick_close(g, state),
+                TestToken::Hold => state.borrow_mut().quick.test_hold = true,
+                TestToken::Release => state.borrow_mut().quick.test_hold = false,
+                TestToken::In(i) => {
+                    // A trigger token while the hold button is down (the real one, read as the
+                    // game's LB control, or `hold`) opens the picker as a real trigger press does.
+                    let s = quick_pad_sample(g, &state.borrow().quick);
+                    let opening = matches!(i, quick::Input::Prev | quick::Input::Next)
+                        && state.borrow().quick.open.is_none()
+                        && s.hold;
+                    if opening && quick_can_open(g, state) {
+                        quick_open(g, state, Mode::Hold, s);
+                    }
+                    if state.borrow().quick.open.is_some() {
+                        quick_input(g, state, i);
+                    }
+                }
+            }
+        }
+    }
+
+    // Controller.
+    let mode = state.borrow().quick.open.as_ref().map(|q| q.mode).or(mode);
+    if controller || mode.is_some() || test_input {
+        let s = quick_pad_sample(g, &state.borrow().quick);
+        let prev = core::mem::replace(&mut state.borrow_mut().quick.prev, s);
+        if state.borrow().quick.open.is_none() {
+            if controller && quick::hold_opens(prev, s) && quick_can_open(g, state) {
+                // Open on the trigger's press, then let that press step once.
+                quick_open(g, state, Mode::Hold, prev);
+            }
+        }
+        if state.borrow().quick.open.is_some() {
+            let events = state.borrow_mut().quick.edges.step(s);
+            for e in events {
+                match e {
+                    PadEvent::HoldEnd => {
+                        if state.borrow().quick.open.as_ref().is_some_and(|q| q.mode == Mode::Hold) {
+                            quick_release(g, state);
+                        }
+                    }
+                    PadEvent::In(i) => {
+                        if quick_input(g, state, i) {
+                            break;
+                        }
+                    }
+                }
+                if state.borrow().quick.open.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Keyboard (toggle mode).
+    let toggle_open = state.borrow().quick.open.as_ref().is_some_and(|q| q.mode == Mode::Toggle);
+    if toggle_open {
+        // Keep the K&M mod's keys and mouse out of the game, and a controller's aim/fire.
+        viper_rt::bus::set_menu_blocking_until(now + 300);
+        for &c in QUICK_BLOCKED {
+            viper::controls::disable(g, c);
+        }
+        let inputs = quick_key_inputs(g, &mut state.borrow_mut().quick);
+        for i in inputs {
+            if quick_input(g, state, i) {
+                break;
+            }
+        }
+    }
+
+    if state.borrow().quick.open.is_none() {
+        return;
+    }
+    // Close if the player got into a vehicle or died.
+    let still_ok = g
+        .player()
+        .map(|me| matches!(me.vehicle(), Ok(None)) && me.death_state().map(|d| !d.is_dead()).unwrap_or(false))
+        .unwrap_or(false);
+    if !still_ok {
+        quick_close(g, state);
+        return;
+    }
+    let due = state.borrow().quick.rebuild_at.is_some_and(|t| now >= t);
+    if due {
+        let w = quick_weapons(g, state);
+        let mut st = state.borrow_mut();
+        st.quick.rebuild_at = None;
+        if let Some(q) = st.quick.open.as_mut() {
+            q.set_weapons(w);
+        }
+    }
+    quick_draw(g, state);
+}
+
+/// `inventory_anywhere` (Num 9): opens Quick Inventory (keyboard and controller), or closes it.
+fn action_open_anywhere(g: &Game<'_>, state: &Rc<RefCell<StashState>>) -> Result<()> {
+    if state.borrow().quick.open.is_some() {
+        quick_close(g, state);
+        return Ok(());
+    }
+    if !quick_can_open(g, state) {
+        let _ = g.notify("Quick Inventory works on foot, outside menus.");
+        return Ok(());
+    }
+    let s = quick_pad_sample(g, &state.borrow().quick);
+    quick_open(g, state, quick::Mode::Toggle, s);
+    quick_draw(g, state);
+    Ok(())
+}
+
+fn ensure_quick_running(g: &Game<'_>, state: &Rc<RefCell<StashState>>) {
+    if state.borrow().quick.timer.is_some() {
+        return;
+    }
+    let st = Rc::clone(state);
+    let id = g.every(1, move |g| {
+        quick_tick(g, &st);
+        Ok(Flow::Continue)
+    });
+    state.borrow_mut().quick.timer = Some(id);
 }
 
 /// Cleans up the target vehicle (car seat, or bike straps): returns all stashed & strapped weapons
@@ -3242,7 +3698,7 @@ impl StashMenu {
                     .description("Save what you wear into slots #1-#3 (only away from vehicles). Cars let you change into them."),
                 MainRow::Anywhere => Row::submenu("Inventory Anywhere")
                     .detail(format!("{} guns", st.anywhere.len()))
-                    .description(format!("Your outfits #1-#3 and a weapon stash, anywhere, no vehicle needed ({}).", st.keys.1)),
+                    .description(format!("Your outfits #1-#3 and a weapon stash, anywhere. Quick picker: {} or hold LB + LT/RT.", st.keys.1)),
                 MainRow::VehicleMode => Row::action("Car Vehicle Mode")
                     .detail(st.vehicle_mode.label())
                     .description("For cars: toggle between No-Trunk / 2-Seaters (default) and All Vehicles with a passenger seat."),
@@ -3573,7 +4029,26 @@ fn register(m: &mut Mod) {
         action_quick_shortcut(g, &st_quick)
     });
 
-    // Inventory Anywhere (Num 9): the menu straight on that page.
+    // Quick Inventory settings (`[mod]` in mods/viper_passenger_seat_stash.toml).
+    {
+        let controller = m.setting_bool("quick_controller").unwrap_or(true);
+        let swap = m.setting_bool("quick_swap_triggers").unwrap_or(false);
+        let test = m.setting_bool("quick_test_input").unwrap_or(false);
+        let hold = match m.setting("quick_hold_button") {
+            Some(v) => quick::parse_hold_button(v).unwrap_or_else(|| {
+                viper::log!("passenger-seat-stash: quick_hold_button = {v} is not a controller button; using LB");
+                viper::pad::BTN_LB
+            }),
+            None => viper::pad::BTN_LB,
+        };
+        let mut st = state.borrow_mut();
+        st.quick.controller = controller;
+        st.quick.swap_triggers = swap;
+        st.quick.test_input = test;
+        st.quick.hold_bit = hold;
+    }
+
+    // Inventory Anywhere (Num 9): Quick Inventory, the picker (no VIper menu).
     let st_any = Rc::clone(&state);
     hotkeys::action_now(m, keys.as_ref(), "inventory_anywhere", Chord::new(Key::Numpad9), move |g| {
         action_open_anywhere(g, &st_any)
@@ -3585,9 +4060,11 @@ fn register(m: &mut Mod) {
         ensure_launcher_keybindings_seeded();
         st_start.borrow_mut().load_settings(g);
         ensure_watcher_running(g, &st_start);
+        ensure_quick_running(g, &st_start);
         viper::log!(
-            "passenger-seat-stash v{MOD_VERSION}: ready (Car Seat + Motorcycle/Bicycle Straps, {})",
-            st_start.borrow().keys.0
+            "passenger-seat-stash v{MOD_VERSION}: ready (Car Seat + Motorcycle/Bicycle Straps, {}; Quick Inventory: {}, hold LB + LT/RT)",
+            st_start.borrow().keys.0,
+            st_start.borrow().keys.1
         );
         Ok(())
     });
@@ -3609,6 +4086,11 @@ fn register(m: &mut Mod) {
         if let Some(task) = watcher {
             g.cancel(task);
         }
+        let quick_timer = st_unload.borrow_mut().quick.timer.take();
+        if let Some(task) = quick_timer {
+            g.cancel(task);
+        }
+        quick_close(g, &st_unload);
         let mut attach = AttachNatives::default();
         for prop in props {
             detach_and_delete_prop(g, &mut attach, Some(prop));
@@ -3816,9 +4298,11 @@ mod tests {
         let seeded = seed_missing_keybindings_toml("").expect("should seed missing key");
         assert!(seeded.contains("seat_stash_quick = \"Numpad3\""));
         assert!(seeded.contains("inventory_anywhere = \"Numpad9\""));
+        assert!(seeded.contains("quick_hold_button = \"LB\""), "{seeded}");
+        assert!(seeded.contains("quick_controller"), "{seeded}");
         assert_eq!(seed_missing_keybindings_toml(&seeded), None);
-        let custom = "[keys]\nmenu = \"F8\"\nseat_stash_quick = \"Ctrl+K\"\ninventory_anywhere = \"Ctrl+J\"\n";
-        assert_eq!(seed_missing_keybindings_toml(custom), None);
+        let custom = "[mod]\nquick_controller = false\nquick_hold_button = \"RB\"\nquick_swap_triggers = true\n\n[keys]\nmenu = \"F8\"\nseat_stash_quick = \"Ctrl+K\"\ninventory_anywhere = \"Ctrl+J\"\n";
+        assert_eq!(seed_missing_keybindings_toml(custom), None, "player settings and rebinds stay");
         // A 0.2.3 toml (only the old key) gets the new one, and keeps the player's rebind.
         let old = "[keys]\nseat_stash_quick = \"Ctrl+K\"\n";
         let up = seed_missing_keybindings_toml(old).expect("adds inventory_anywhere");

@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.6
+
+- Quick Inventory: Inventory Anywhere without the VIper menu. On a controller, hold LB (the
+  game's weapon wheel opens as usual) and press LT / RT: a picker steps through every weapon you
+  carry and every weapon in Inventory Anywhere. D-pad Up / Down switches to your saved outfits
+  #1-#3. Let go of LB to draw or take back the weapon shown (or wear the outfit). B cancels and
+  X stores the weapon in hand. An LB hold without a trigger is still the game's wheel, and an LB
+  tap still holsters / draws. Settings in `[mod]`: `quick_controller`, `quick_hold_button` (LB,
+  RB, View, ...), `quick_swap_triggers`. Asked for in #mod-requests: "press LB and change
+  weapons with LT and RT, as if I'm opening the car inventory".
+- The Inventory Anywhere key (Num 9) now opens Quick Inventory: Left / Right browse, Up / Down
+  switch rows, Enter uses, X stores the weapon in hand, Backspace or Num 9 closes. Storing all big
+  guns and saving outfits stay on the menu's Inventory page (Num 3 or the mod menu key).
+- The game's own vehicle-inventory menu can't be opened on foot: it is game code tied to a
+  vehicle, so Quick Inventory is this mod's own picker.
+
 ## v0.2.5
 
 - Built on VIper framework 9d713180: menu text that is too long now shrinks, then ends in "…".
