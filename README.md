@@ -1,0 +1,28 @@
+# Passenger Seat & Bike Stash
+
+Use a car's passenger seat like a trunk: change into saved outfits #1-#3 (saved from the menu away from vehicles), stash the weapon in hand or Store All Big Guns (long guns only: pistols, binoculars and the fishing rod stay on you) and take any one back. Motorcycles: strap up to 2 rifles/shotguns (no storage box). Bicycles: 1 strapped rifle. Police spot strapped rifles. Alt+S opens the menu (v0.2.3).
+
+A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
+in the VIper launcher.
+
+## Building
+
+```sh
+rustup target add x86_64-pc-windows-msvc
+cargo build --release --locked
+```
+
+The DLL is `target/x86_64-pc-windows-msvc/release/viper_passenger_seat_stash.dll`.
+
+## Releasing
+
+Bump `version` in `Cargo.toml`, add a `## v<version>` section to `CHANGELOG.md`, and merge the
+change into `main` through a pull request. GitHub Actions builds and attests the DLL, and the
+VIper marketplace publishes it after its checks. See
+[docs/mod-repos.md](https://github.com/viper-community/viper/blob/main/docs/mod-repos.md).
+
+Don't edit `.github/` or `CODEOWNERS`: they come from the VIper template.
+
+## License
+
+GPL-3.0-or-later. See `LICENSE`.
