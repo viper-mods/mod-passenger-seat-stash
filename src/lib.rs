@@ -13,8 +13,8 @@
 //!
 //! ## Default Hotkeys (rebindable in VIper Launcher → Key Bindings or `mods/viper_passenger_seat_stash.toml`)
 //! - **Mod Menu**: auto-assigned free `F5`–`F12` key by VIper Launcher (`m.mod_menu(...)`)
-//! - **`seat_stash_quick`** (`Alt+S`): opens the same menu (never stashes or cleans up by itself)
-//! - **`inventory_anywhere`** (`Alt+Y`): opens **Inventory Anywhere**, the trunk without a vehicle:
+//! - **`seat_stash_quick`** (`Numpad3`): opens the same menu (never stashes or cleans up by itself)
+//! - **`inventory_anywhere`** (`Numpad9`): opens **Inventory Anywhere**, the trunk without a vehicle:
 //!   wear or save outfits `#1..#3` and store / take back weapons anywhere. Its weapons are kept
 //!   across game sessions (the seat and straps are not).
 
@@ -45,6 +45,8 @@ use viper_rt::link::game_addr;
 use viper_rt::math::Vec3;
 use viper_rt::sys;
 
+mod hotkeys;
+
 #[cfg(not(test))]
 viper::register!(register);
 
@@ -52,7 +54,7 @@ viper::register!(register);
 // Constants & Verified GTA VI Engine Offsets
 // ---------------------------------------------------------------------------
 
-const MOD_VERSION: &str = "0.2.4";
+const MOD_VERSION: &str = "0.2.5";
 
 const JASON_MODEL: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
 const LUCIA_MODEL: Model = Model::from_hash(0x6B13_B6B4_3F95_9856);
@@ -74,10 +76,10 @@ const EQUIP_COMPONENT_SIG: [u8; 16] = [
 ];
 const C25_CURRENT_RIGHT: usize = 0x88;
 
-/// Default keyboard shortcut for the quick stash / clean-up toggle (`Alt+S`).
-const DEFAULT_KEY_SEAT_STASH_QUICK: &str = "Alt+S";
-/// Default shortcut that opens Inventory Anywhere (`Alt+Y`).
-const DEFAULT_KEY_INVENTORY_ANYWHERE: &str = "Alt+Y";
+/// Default keyboard shortcut for the quick stash menu: a plain key (see `hotkeys`), Alt+S before 0.2.5.
+const DEFAULT_KEY_SEAT_STASH_QUICK: &str = "Numpad3";
+/// Default shortcut that opens Inventory Anywhere: a plain key, Alt+Y before 0.2.5.
+const DEFAULT_KEY_INVENTORY_ANYWHERE: &str = "Numpad9";
 /// Inventory Anywhere holds as many weapons as a car seat.
 const MAX_ANYWHERE_WEAPONS: usize = 64;
 
@@ -1431,6 +1433,8 @@ fn weapon_carry_kind(find_fn: usize, hash: u32) -> Option<u32> {
 // ---------------------------------------------------------------------------
 
 struct StashState {
+    /// The quick-stash and Inventory Anywhere keys as the player reads them.
+    keys: (String, String),
     vehicle_mode: VehicleMode,
     block_partner: bool,
     police_spot_strapped: bool,
@@ -1464,6 +1468,10 @@ struct StashState {
 impl Default for StashState {
     fn default() -> Self {
         Self {
+            keys: (
+                hotkeys::pretty_key(DEFAULT_KEY_SEAT_STASH_QUICK),
+                hotkeys::pretty_key(DEFAULT_KEY_INVENTORY_ANYWHERE),
+            ),
             vehicle_mode: VehicleMode::NoTrunkOrTwoSeater,
             block_partner: true,
             police_spot_strapped: true,
@@ -2623,7 +2631,7 @@ fn action_anywhere_take(g: &Game<'_>, state: &Rc<RefCell<StashState>>, idx: usiz
     Ok(())
 }
 
-/// `inventory_anywhere` (`Alt+Y`): opens the menu straight on the Inventory Anywhere page.
+/// `inventory_anywhere`: opens the menu straight on the Inventory Anywhere page.
 fn action_open_anywhere(g: &Game<'_>, state: &Rc<RefCell<StashState>>) -> Result<()> {
     {
         let mut st = state.borrow_mut();
@@ -2747,7 +2755,7 @@ fn action_clean_up_car(g: &Game<'_>, state: &Rc<RefCell<StashState>>) -> Result<
     Ok(())
 }
 
-/// `Alt+S`: opens the stash menu, where each outfit and weapon is picked individually. It never
+/// `seat_stash_quick`: opens the stash menu, where each outfit and weapon is picked individually. It never
 /// stashes or cleans up anything by itself.
 fn action_quick_shortcut(g: &Game<'_>, _state: &Rc<RefCell<StashState>>) -> Result<()> {
     g.open_menu();
@@ -3234,7 +3242,7 @@ impl StashMenu {
                     .description("Save what you wear into slots #1-#3 (only away from vehicles). Cars let you change into them."),
                 MainRow::Anywhere => Row::submenu("Inventory Anywhere")
                     .detail(format!("{} guns", st.anywhere.len()))
-                    .description("Your outfits #1-#3 and a weapon stash, anywhere, no vehicle needed (Alt+Y)."),
+                    .description(format!("Your outfits #1-#3 and a weapon stash, anywhere, no vehicle needed ({}).", st.keys.1)),
                 MainRow::VehicleMode => Row::action("Car Vehicle Mode")
                     .detail(st.vehicle_mode.label())
                     .description("For cars: toggle between No-Trunk / 2-Seaters (default) and All Vehicles with a passenger seat."),
@@ -3548,15 +3556,26 @@ fn register(m: &mut Mod) {
         anywhere_layout: Vec::new(),
     });
 
-    // Quick shortcut (Alt+S, auto-seeded into mods/viper_passenger_seat_stash.toml on start).
+    // The one-time move off the old Alt+S / Alt+Y defaults runs before the keys are bound, so a
+    // moved key works from this start on.
+    let keys = hotkeys::load_and_migrate();
+    {
+        let label = |a: &str, d: &str| hotkeys::key_label(hotkeys::key_now(m, keys.as_ref(), a), d);
+        state.borrow_mut().keys = (
+            label("seat_stash_quick", DEFAULT_KEY_SEAT_STASH_QUICK),
+            label("inventory_anywhere", DEFAULT_KEY_INVENTORY_ANYWHERE),
+        );
+    }
+
+    // Quick shortcut (Num 3, auto-seeded into mods/viper_passenger_seat_stash.toml on start).
     let st_quick = Rc::clone(&state);
-    m.action("seat_stash_quick", Chord::new(Key::S).alt(), move |g| {
+    hotkeys::action_now(m, keys.as_ref(), "seat_stash_quick", Chord::new(Key::Numpad3), move |g| {
         action_quick_shortcut(g, &st_quick)
     });
 
-    // Inventory Anywhere (Alt+Y): the menu straight on that page.
+    // Inventory Anywhere (Num 9): the menu straight on that page.
     let st_any = Rc::clone(&state);
-    m.action("inventory_anywhere", Chord::new(Key::Y).alt(), move |g| {
+    hotkeys::action_now(m, keys.as_ref(), "inventory_anywhere", Chord::new(Key::Numpad9), move |g| {
         action_open_anywhere(g, &st_any)
     });
 
@@ -3567,7 +3586,8 @@ fn register(m: &mut Mod) {
         st_start.borrow_mut().load_settings(g);
         ensure_watcher_running(g, &st_start);
         viper::log!(
-            "passenger-seat-stash v{MOD_VERSION}: ready (Car Seat + Motorcycle/Bicycle Straps, Alt+S)"
+            "passenger-seat-stash v{MOD_VERSION}: ready (Car Seat + Motorcycle/Bicycle Straps, {})",
+            st_start.borrow().keys.0
         );
         Ok(())
     });
@@ -3794,8 +3814,8 @@ mod tests {
     #[test]
     fn toml_keybind_seeding_adds_default_without_overwriting_user_rebind() {
         let seeded = seed_missing_keybindings_toml("").expect("should seed missing key");
-        assert!(seeded.contains("seat_stash_quick = \"Alt+S\""));
-        assert!(seeded.contains("inventory_anywhere = \"Alt+Y\""));
+        assert!(seeded.contains("seat_stash_quick = \"Numpad3\""));
+        assert!(seeded.contains("inventory_anywhere = \"Numpad9\""));
         assert_eq!(seed_missing_keybindings_toml(&seeded), None);
         let custom = "[keys]\nmenu = \"F8\"\nseat_stash_quick = \"Ctrl+K\"\ninventory_anywhere = \"Ctrl+J\"\n";
         assert_eq!(seed_missing_keybindings_toml(custom), None);
@@ -3803,7 +3823,7 @@ mod tests {
         let old = "[keys]\nseat_stash_quick = \"Ctrl+K\"\n";
         let up = seed_missing_keybindings_toml(old).expect("adds inventory_anywhere");
         assert!(up.contains("seat_stash_quick = \"Ctrl+K\""));
-        assert!(up.contains("inventory_anywhere = \"Alt+Y\""));
+        assert!(up.contains("inventory_anywhere = \"Numpad9\""));
     }
 
     #[test]

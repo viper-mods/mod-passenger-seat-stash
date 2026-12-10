@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.5
+
+- Built on VIper framework 9d713180: menu text that is too long now shrinks, then ends in "…".
+- New default keys, plain number-pad keys: the stash menu shortcut **Num 3** (was Alt+S) and
+  Inventory Anywhere **Num 9** (was Alt+Y). Keyboard and Mouse Settings uses Alt to switch
+  shoulders and S to move, so the old chords also did that. Keys still on the old defaults (which
+  earlier versions wrote into the settings file) move once, in the same game; keys you set yourself
+  stay. The menu shows the key you actually have.
+
 ## v0.2.4
 
 - Inventory Anywhere (new `inventory_anywhere` key, default Alt+Y, also a row in the menu): the

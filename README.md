@@ -1,6 +1,6 @@
 # Passenger Seat & Bike Stash
 
-Use a car's passenger seat like a trunk: change into saved outfits #1-#3 (saved from the menu away from vehicles), stash the weapon in hand or Store All Big Guns (long guns only: pistols, binoculars and the fishing rod stay on you) and take any one back. Motorcycles: strap up to 2 rifles/shotguns (no storage box). Bicycles: 1 strapped rifle. Police spot strapped rifles. INVENTORY ANYWHERE (Alt+Y): the trunk without a vehicle: wear or save outfits #1-#3 and store any weapon or all big guns, then take any one back, anywhere; stored weapons are kept across game sessions. Alt+S opens the menu (v0.2.4).
+Use a car's passenger seat like a trunk: change into saved outfits #1-#3 (saved from the menu away from vehicles), stash the weapon in hand or Store All Big Guns (long guns only: pistols, binoculars and the fishing rod stay on you) and take any one back. Motorcycles: strap up to 2 rifles/shotguns (no storage box). Bicycles: 1 strapped rifle. Police spot strapped rifles. INVENTORY ANYWHERE (Num 9): the trunk without a vehicle: wear or save outfits #1-#3 and store any weapon or all big guns, then take any one back, anywhere; stored weapons are kept across game sessions. Alt+S opens the menu (v0.2.4).
 
 A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
 in the VIper launcher.
