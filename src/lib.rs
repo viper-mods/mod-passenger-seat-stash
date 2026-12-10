@@ -1,4 +1,4 @@
-//! Passenger Seat Stash (`viper_passenger_seat_stash` v0.2.3): a trunk for vehicles that have none.
+//! Passenger Seat Stash (`viper_passenger_seat_stash` v0.2.4): a trunk for vehicles that have none.
 //! - **Cars (front passenger seat, works like a trunk)**: change into saved outfits `#1..#3`, stash the
 //!   weapon in hand, or **Store All Big Guns** (rifles, shotguns, snipers, machine guns, launchers:
 //!   the long guns that take a weapon-wheel slot and can't be concealed), and take any one back.
@@ -14,6 +14,9 @@
 //! ## Default Hotkeys (rebindable in VIper Launcher → Key Bindings or `mods/viper_passenger_seat_stash.toml`)
 //! - **Mod Menu**: auto-assigned free `F5`–`F12` key by VIper Launcher (`m.mod_menu(...)`)
 //! - **`seat_stash_quick`** (`Alt+S`): opens the same menu (never stashes or cleans up by itself)
+//! - **`inventory_anywhere`** (`Alt+Y`): opens **Inventory Anywhere**, the trunk without a vehicle:
+//!   wear or save outfits `#1..#3` and store / take back weapons anywhere. Its weapons are kept
+//!   across game sessions (the seat and straps are not).
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(test, allow(dead_code))]
@@ -49,7 +52,7 @@ viper::register!(register);
 // Constants & Verified GTA VI Engine Offsets
 // ---------------------------------------------------------------------------
 
-const MOD_VERSION: &str = "0.2.3";
+const MOD_VERSION: &str = "0.2.4";
 
 const JASON_MODEL: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
 const LUCIA_MODEL: Model = Model::from_hash(0x6B13_B6B4_3F95_9856);
@@ -73,6 +76,10 @@ const C25_CURRENT_RIGHT: usize = 0x88;
 
 /// Default keyboard shortcut for the quick stash / clean-up toggle (`Alt+S`).
 const DEFAULT_KEY_SEAT_STASH_QUICK: &str = "Alt+S";
+/// Default shortcut that opens Inventory Anywhere (`Alt+Y`).
+const DEFAULT_KEY_INVENTORY_ANYWHERE: &str = "Alt+Y";
+/// Inventory Anywhere holds as many weapons as a car seat.
+const MAX_ANYWHERE_WEAPONS: usize = 64;
 
 /// Saved outfit slots (`#1..#3`), all of which a car's passenger seat carries.
 const MAX_SAVED_OUTFITS: usize = 3;
@@ -109,6 +116,8 @@ const KEY_POLICE_SPOT_STRAPPED: &str = "passenger_seat_stash.police_spot_strappe
 const KEY_SAVED_OUTFIT_PREFIX: &str = "passenger_seat_stash.saved_outfit.";
 const KEY_SAVED_MODEL_PREFIX: &str = "passenger_seat_stash.saved_model.";
 const KEY_SAVED_NAME_PREFIX: &str = "passenger_seat_stash.saved_name.";
+/// Inventory Anywhere weapons, `hash:ammo` (hex hash) separated by `;`. Kept across sessions.
+const KEY_ANYWHERE_WEAPONS: &str = "passenger_seat_stash.anywhere_weapons";
 
 // Toasts.
 const TOAST_SEAT_OCCUPIED: &str = "Passenger seat is occupied — cannot stash!";
@@ -127,6 +136,7 @@ const PAGE_OUTFITS: u32 = 1;
 const PAGE_WEAPONS: u32 = 2;
 const PAGE_STRAPS: u32 = 3;
 const PAGE_WARDROBE: u32 = 6;
+const PAGE_ANYWHERE: u32 = 7;
 
 // Read-only piece -> kind table from GTA VI's wardrobe catalog (verified in outfit-lock).
 const PIECES_GLOBAL: u32 = 0x0AB5_66C0;
@@ -983,18 +993,59 @@ fn decode_items(raw: &str) -> Vec<Item> {
     items
 }
 
+/// Inventory Anywhere weapons as `hash:ammo;...` (names are read from the game's catalog later).
+fn encode_anywhere(weapons: &[StashedWeapon]) -> String {
+    let mut enc = String::new();
+    for (idx, w) in weapons.iter().enumerate() {
+        if idx > 0 {
+            enc.push(';');
+        }
+        enc.push_str(&format!("{:08x}:{}", w.hash, w.ammo));
+    }
+    enc
+}
+
+fn decode_anywhere(raw: &str) -> Vec<StashedWeapon> {
+    let mut out = Vec::new();
+    for tok in raw.split(';') {
+        let mut parts = tok.split(':');
+        let (Some(h_s), Some(a_s)) = (parts.next(), parts.next()) else { continue };
+        let (Ok(hash), Ok(ammo)) = (u32::from_str_radix(h_s.trim(), 16), a_s.trim().parse::<u32>())
+        else {
+            continue;
+        };
+        if hash == 0 || out.len() >= MAX_ANYWHERE_WEAPONS {
+            continue;
+        }
+        out.push(StashedWeapon {
+            hash,
+            ammo,
+            name: String::new(),
+            size: WeaponSize::Small,
+            prop_model_hash: None,
+            prop_obj: None,
+        });
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // VIper Launcher Key Bindings TOML Seeding
 // ---------------------------------------------------------------------------
 
 fn seed_missing_keybindings_toml(existing: &str) -> Option<String> {
     let (mut cfg, _) = Config::parse(existing);
-    if cfg.get("keys.seat_stash_quick").is_none() {
-        cfg.set("keys.seat_stash_quick", DEFAULT_KEY_SEAT_STASH_QUICK);
-        Some(cfg.to_toml())
-    } else {
-        None
+    let mut changed = false;
+    for (key, default) in [
+        ("keys.seat_stash_quick", DEFAULT_KEY_SEAT_STASH_QUICK),
+        ("keys.inventory_anywhere", DEFAULT_KEY_INVENTORY_ANYWHERE),
+    ] {
+        if cfg.get(key).is_none() {
+            cfg.set(key, default);
+            changed = true;
+        }
     }
+    changed.then(|| cfg.to_toml())
 }
 
 fn parent_wide_dir(dir: &[u16]) -> Option<Vec<u16>> {
@@ -1403,6 +1454,11 @@ struct StashState {
     last_police_sighting_ms: Option<u64>,
     last_menu_refresh_ms: u64,
     watcher: Option<TaskId>,
+    /// Inventory Anywhere: weapons kept off the player, reachable anywhere (persisted).
+    anywhere: Vec<StashedWeapon>,
+    /// The Inventory Anywhere key asked for the menu: open it on that page.
+    open_anywhere: bool,
+    menu_open: bool,
 }
 
 impl Default for StashState {
@@ -1427,6 +1483,9 @@ impl Default for StashState {
             last_police_sighting_ms: None,
             last_menu_refresh_ms: 0,
             watcher: None,
+            anywhere: Vec::new(),
+            open_anywhere: false,
+            menu_open: false,
         }
     }
 }
@@ -1442,6 +1501,7 @@ impl StashState {
         if let Some(p) = store.get_bool(KEY_POLICE_SPOT_STRAPPED) {
             self.police_spot_strapped = p;
         }
+        self.anywhere = store.get_str(KEY_ANYWHERE_WEAPONS).map(|raw| decode_anywhere(&raw)).unwrap_or_default();
         self.saved_outfits = alloc::vec![None; MAX_SAVED_OUTFITS];
         for i in 0..MAX_SAVED_OUTFITS {
             let items_key = format!("{KEY_SAVED_OUTFIT_PREFIX}{i}");
@@ -1471,6 +1531,11 @@ impl StashState {
         store.set_i64(KEY_VEHICLE_MODE, self.vehicle_mode.as_i64());
         store.set_bool(KEY_BLOCK_PARTNER, self.block_partner);
         store.set_bool(KEY_POLICE_SPOT_STRAPPED, self.police_spot_strapped);
+        if self.anywhere.is_empty() {
+            store.remove_key(KEY_ANYWHERE_WEAPONS);
+        } else {
+            store.set_str(KEY_ANYWHERE_WEAPONS, &encode_anywhere(&self.anywhere));
+        }
         for i in 0..MAX_SAVED_OUTFITS {
             let items_key = format!("{KEY_SAVED_OUTFIT_PREFIX}{i}");
             let model_key = format!("{KEY_SAVED_MODEL_PREFIX}{i}");
@@ -1897,13 +1962,14 @@ fn wardrobe_blocked_near_vehicle(g: &Game<'_>) -> bool {
 }
 
 /// Saves the worn outfit into saved wardrobe slot `slot` (`0..MAX_SAVED_OUTFITS`), overwriting it.
-/// Only away from vehicles.
+/// Only away from vehicles, unless saved from Inventory Anywhere (`anywhere`).
 fn action_save_wardrobe_outfit(
     g: &Game<'_>,
     state: &Rc<RefCell<StashState>>,
     slot: usize,
+    anywhere: bool,
 ) -> Result<()> {
-    if slot >= MAX_SAVED_OUTFITS || wardrobe_blocked_near_vehicle(g) {
+    if slot >= MAX_SAVED_OUTFITS || (!anywhere && wardrobe_blocked_near_vehicle(g)) {
         return Ok(());
     }
     let me = g.player()?;
@@ -1979,11 +2045,25 @@ fn action_change_into_saved_outfit(
     if !check_vehicle_eligible_or_notify(g, category, mode, &veh) {
         return Ok(());
     }
+    wear_saved_outfit(g, state, slot, "from the passenger seat")
+}
+
+/// Changes into saved outfit `slot` (`0..MAX_SAVED_OUTFITS`), keeping the body hair worn now.
+/// `place` ends the done message ("from the passenger seat", "from Inventory Anywhere").
+fn wear_saved_outfit(
+    g: &Game<'_>,
+    state: &Rc<RefCell<StashState>>,
+    slot: usize,
+    place: &str,
+) -> Result<()> {
+    if slot >= MAX_SAVED_OUTFITS {
+        return Ok(());
+    }
     let me = g.player()?;
     let cur_model = me.model()?;
     let Some(target) = state.borrow().saved_outfit(slot).cloned() else {
         let _ = g.notify(&format!(
-            "Saved Outfit #{} is empty: save one from the menu away from vehicles.",
+            "Saved Outfit #{} is empty: save one in Inventory Anywhere or away from vehicles.",
             slot + 1
         ));
         return Ok(());
@@ -2004,7 +2084,7 @@ fn action_change_into_saved_outfit(
         g,
         Rc::clone(state),
         items,
-        format!("Changed into {} from the passenger seat", target.name),
+        format!("Changed into {} {place}", target.name),
     )
 }
 
@@ -2016,16 +2096,29 @@ fn action_change_into_saved_outfit(
 fn verify_removed_later(
     g: &Game<'_>,
     state: &Rc<RefCell<StashState>>,
-    key: VehicleKey,
+    loc: StashLoc,
     hashes: Vec<u32>,
 ) {
-    check_removed_after(g, state, key, hashes, 1);
+    check_removed_after(g, state, loc, hashes, 1);
+}
+
+/// Where stashed weapons went: a vehicle, or Inventory Anywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StashLoc {
+    Vehicle(VehicleKey),
+    Anywhere,
+}
+
+/// Takes the most recently stored copy of `hash` back out of Inventory Anywhere.
+fn take_back_anywhere(list: &mut Vec<StashedWeapon>, hash: u32) -> Option<StashedWeapon> {
+    let i = list.iter().rposition(|w| w.hash == hash)?;
+    Some(list.remove(i))
 }
 
 fn check_removed_after(
     g: &Game<'_>,
     state: &Rc<RefCell<StashState>>,
-    key: VehicleKey,
+    loc: StashLoc,
     hashes: Vec<u32>,
     attempt: u32,
 ) {
@@ -2044,28 +2137,35 @@ fn check_removed_after(
             return Ok(());
         }
         if attempt < 2 {
-            check_removed_after(g, &st, key, still, attempt + 1);
+            check_removed_after(g, &st, loc, still, attempt + 1);
             return Ok(());
         }
         let mut kept = Vec::new();
         {
             let mut s = st.borrow_mut();
             for h in still {
-                let taken = s.stashes.get_mut(&key).and_then(|v| v.take_back(h));
+                let taken = match loc {
+                    StashLoc::Vehicle(key) => s.stashes.get_mut(&key).and_then(|v| v.take_back(h)),
+                    StashLoc::Anywhere => take_back_anywhere(&mut s.anywhere, h),
+                };
                 if let Some(mut w) = taken {
                     let prop = w.prop_obj.take();
                     detach_and_delete_prop(g, &mut s.attach, prop);
                     kept.push(w.name);
                 }
             }
-            s.remove_empty_entry(key);
+            match loc {
+                StashLoc::Vehicle(key) => s.remove_empty_entry(key),
+                StashLoc::Anywhere => s.save_settings(g),
+            }
         }
         if !kept.is_empty() {
             viper::log!("passenger-seat-stash: game kept {:?} in the inventory; stash undone", kept);
             let _ = g.notify(&format!(
-                "The game kept {} on you, so {} not stashed. Try again on foot next to the vehicle.",
+                "The game kept {} on you, so {} not stashed. Try again on foot{}.",
                 kept.join(", "),
-                if kept.len() == 1 { "it was" } else { "they were" }
+                if kept.len() == 1 { "it was" } else { "they were" },
+                if matches!(loc, StashLoc::Vehicle(_)) { " next to the vehicle" } else { "" }
             ));
         }
         Ok(())
@@ -2224,7 +2324,7 @@ fn action_stash_current_weapon(g: &Game<'_>, state: &Rc<RefCell<StashState>>) ->
         }
     }
     ensure_watcher_running(g, state);
-    verify_removed_later(g, state, key, alloc::vec![weapon.hash()]);
+    verify_removed_later(g, state, StashLoc::Vehicle(key), alloc::vec![weapon.hash()]);
     Ok(())
 }
 
@@ -2322,7 +2422,7 @@ fn action_stash_all_big_guns(g: &Game<'_>, state: &Rc<RefCell<StashState>>) -> R
     if n > 0 {
         ensure_watcher_running(g, state);
     }
-    verify_removed_later(g, state, key, stored);
+    verify_removed_later(g, state, StashLoc::Vehicle(key), stored);
     let total = state.borrow().stashes.get(&key).map_or(0, |s| s.weapons.len());
     let _ = g.notify(&if full {
         format!("Stashed {n} big guns on the passenger seat (seat full: {total}/{MAX_STASHED_WEAPONS})")
@@ -2362,14 +2462,177 @@ fn action_retrieve_stashed_weapon(
 
     match retrieved {
         Ok((w, cat)) => {
-            let _ = me.give_weapon(Weapon::from_hash(w.hash), w.ammo);
             let place = if from_strap { strap_name(cat, slot_idx) } else { "passenger seat" };
+            if let Err(e) = me.give_weapon(Weapon::from_hash(w.hash), w.ammo) {
+                // Never lose it: the game refused it (its weapon slot is full), so it stays stored.
+                viper::log!("passenger-seat-stash: give_weapon refused: {e:?}");
+                let _ = g.notify(&refused_toast(&w.name, place));
+                let mut st = state.borrow_mut();
+                let stash = st.stashes.entry(key).or_insert_with(|| VehicleStash::new(cat));
+                let mut w = w;
+                w.prop_obj = None;
+                if from_strap && slot_idx < MAX_STRAPS && stash.straps[slot_idx].is_none() {
+                    stash.straps[slot_idx] = Some(w);
+                } else {
+                    let at = slot_idx.min(stash.weapons.len());
+                    stash.weapons.insert(at, w);
+                }
+                return Ok(());
+            }
             let _ = g.notify(&format!("Retrieved {} ({} rds) from the {place}", w.name, w.ammo));
         }
         Err(_) => {
             let _ = g.notify("That weapon slot is empty.");
         }
     }
+    Ok(())
+}
+
+fn refused_toast(name: &str, place: &str) -> String {
+    format!(
+        "No free slot for {name}, so it stays in the {place}. Store a gun of that type first (or allow several per slot in Weapon Loadout Switcher)."
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Inventory Anywhere: saved outfits and a weapon stash reachable anywhere
+// ---------------------------------------------------------------------------
+
+/// Fills in the names (and sizes) of Inventory Anywhere weapons loaded from the store.
+fn ensure_anywhere_names(g: &Game<'_>, state: &Rc<RefCell<StashState>>) {
+    let mut st = state.borrow_mut();
+    let missing: Vec<usize> = (0..st.anywhere.len()).filter(|&i| st.anywhere[i].name.is_empty()).collect();
+    for i in missing {
+        let hash = st.anywhere[i].hash;
+        let (name, size) = st.weapon_info(g, Weapon::from_hash(hash));
+        st.anywhere[i].name = name;
+        st.anywhere[i].size = size;
+    }
+}
+
+/// Moves the weapons in `picks` (weapon, name, size) off the player into Inventory Anywhere.
+/// Returns how many were stored.
+fn store_anywhere(
+    g: &Game<'_>,
+    state: &Rc<RefCell<StashState>>,
+    me: &Player<'_>,
+    picks: Vec<(Weapon, String, WeaponSize)>,
+) -> usize {
+    let mut stored = Vec::new();
+    for (w, name, size) in picks {
+        if state.borrow().anywhere.len() >= MAX_ANYWHERE_WEAPONS {
+            break;
+        }
+        let ammo = me.ammo(w).unwrap_or(0);
+        if let Err(e) = me.remove_weapon(w) {
+            viper::log!("passenger-seat-stash: remove_weapon {name} failed: {e:?}");
+            continue;
+        }
+        state.borrow_mut().anywhere.push(StashedWeapon {
+            hash: w.hash(),
+            ammo,
+            name,
+            size,
+            prop_model_hash: None,
+            prop_obj: None,
+        });
+        stored.push(w.hash());
+    }
+    let n = stored.len();
+    if n > 0 {
+        state.borrow().save_settings(g);
+    }
+    verify_removed_later(g, state, StashLoc::Anywhere, stored);
+    n
+}
+
+fn action_anywhere_stash_in_hand(g: &Game<'_>, state: &Rc<RefCell<StashState>>) -> Result<()> {
+    let me = g.player()?;
+    let Some(weapon) = me.weapon_in_hand()? else {
+        let _ = g.notify("Equip a weapon in your hand first to store it!");
+        return Ok(());
+    };
+    let (name, size) = state.borrow_mut().weapon_info(g, weapon);
+    if size == WeaponSize::Tool {
+        let _ = g.notify(&format!("{name} doesn't take a weapon slot — nothing to store."));
+        return Ok(());
+    }
+    if state.borrow().anywhere.len() >= MAX_ANYWHERE_WEAPONS {
+        let _ = g.notify(&format!("Inventory Anywhere is full ({MAX_ANYWHERE_WEAPONS} weapons)!"));
+        return Ok(());
+    }
+    if store_anywhere(g, state, &me, alloc::vec![(weapon, name.clone(), size)]) == 0 {
+        let _ = g.notify(&format!("Could not take {name} from you — nothing was stored."));
+        return Ok(());
+    }
+    let total = state.borrow().anywhere.len();
+    let _ = g.notify(&format!("Stored {name} in Inventory Anywhere ({total} stored)"));
+    Ok(())
+}
+
+fn action_anywhere_store_all_big(g: &Game<'_>, state: &Rc<RefCell<StashState>>) -> Result<()> {
+    let me = g.player()?;
+    let mut big = Vec::new();
+    {
+        let mut st = state.borrow_mut();
+        for wm in g.weapons() {
+            let w = wm.weapon;
+            if w == viper::weapons::HANDS || w == viper::weapons::UNARMED || !me.has_weapon(w).unwrap_or(false) {
+                continue;
+            }
+            let (name, size) = st.weapon_info(g, w);
+            if size == WeaponSize::Large {
+                big.push((w, name, size));
+            }
+        }
+    }
+    if big.is_empty() {
+        let _ = g.notify("You aren't carrying any big guns (pistols and tools stay on you).");
+        return Ok(());
+    }
+    let wanted = big.len();
+    let n = store_anywhere(g, state, &me, big);
+    let total = state.borrow().anywhere.len();
+    let _ = g.notify(&if n < wanted && total >= MAX_ANYWHERE_WEAPONS {
+        format!("Stored {n} big guns (Inventory Anywhere full: {total}/{MAX_ANYWHERE_WEAPONS})")
+    } else {
+        format!("Stored {n} big {} in Inventory Anywhere ({total} stored)", if n == 1 { "gun" } else { "guns" })
+    });
+    Ok(())
+}
+
+fn action_anywhere_take(g: &Game<'_>, state: &Rc<RefCell<StashState>>, idx: usize) -> Result<()> {
+    let me = g.player()?;
+    let Some(w) = ({
+        let mut st = state.borrow_mut();
+        (idx < st.anywhere.len()).then(|| st.anywhere.remove(idx))
+    }) else {
+        let _ = g.notify("That weapon slot is empty.");
+        return Ok(());
+    };
+    if let Err(e) = me.give_weapon(Weapon::from_hash(w.hash), w.ammo) {
+        viper::log!("passenger-seat-stash: give_weapon refused: {e:?}");
+        let _ = g.notify(&refused_toast(&w.name, "Inventory Anywhere"));
+        let mut st = state.borrow_mut();
+        let at = idx.min(st.anywhere.len());
+        st.anywhere.insert(at, w);
+        return Ok(());
+    }
+    state.borrow().save_settings(g);
+    let _ = g.notify(&format!("Took {} ({} rds) from Inventory Anywhere", w.name, w.ammo));
+    Ok(())
+}
+
+/// `inventory_anywhere` (`Alt+Y`): opens the menu straight on the Inventory Anywhere page.
+fn action_open_anywhere(g: &Game<'_>, state: &Rc<RefCell<StashState>>) -> Result<()> {
+    {
+        let mut st = state.borrow_mut();
+        if st.menu_open {
+            return Ok(());
+        }
+        st.open_anywhere = true;
+    }
+    g.open_menu();
     Ok(())
 }
 
@@ -2768,6 +3031,8 @@ enum MainRow {
     CleanUp,
     /// Away from vehicles only: save / clear saved outfits (submenu).
     Wardrobe,
+    /// Everywhere: Inventory Anywhere (submenu).
+    Anywhere,
     VehicleMode,
     BlockPartner,
     PoliceSpot,
@@ -2782,6 +3047,29 @@ enum WeaponRow {
     Take(usize),
 }
 
+/// What a row of the Inventory Anywhere page does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnywhereRow {
+    Wear(usize),
+    Save(usize),
+    StashInHand,
+    StashAllBig,
+    Take(usize),
+    Info,
+}
+
+/// Pure Inventory Anywhere layout: wear and save each outfit slot, store guns, take each one.
+fn anywhere_layout(stored: usize) -> Vec<AnywhereRow> {
+    let mut rows: Vec<AnywhereRow> = (0..MAX_SAVED_OUTFITS).map(AnywhereRow::Wear).collect();
+    rows.extend([AnywhereRow::StashInHand, AnywhereRow::StashAllBig]);
+    rows.extend((0..stored).map(AnywhereRow::Take));
+    if stored == 0 {
+        rows.push(AnywhereRow::Info);
+    }
+    rows.extend((0..MAX_SAVED_OUTFITS).map(AnywhereRow::Save));
+    rows
+}
+
 /// Pure main-page layout: `None` = no vehicle in reach.
 fn main_layout(category: Option<VehicleCategory>) -> Vec<MainRow> {
     let mut rows = alloc::vec![MainRow::Status];
@@ -2794,7 +3082,7 @@ fn main_layout(category: Option<VehicleCategory>) -> Vec<MainRow> {
         }
         None => rows.push(MainRow::Wardrobe),
     }
-    rows.extend([MainRow::VehicleMode, MainRow::BlockPartner, MainRow::PoliceSpot]);
+    rows.extend([MainRow::Anywhere, MainRow::VehicleMode, MainRow::BlockPartner, MainRow::PoliceSpot]);
     rows
 }
 
@@ -2802,9 +3090,61 @@ struct StashMenu {
     state: Rc<RefCell<StashState>>,
     main_layout: Vec<MainRow>,
     weapon_layout: Vec<WeaponRow>,
+    anywhere_layout: Vec<AnywhereRow>,
 }
 
 impl StashMenu {
+    fn build_anywhere_rows(&mut self, g: &Game<'_>) -> Vec<Row> {
+        ensure_anywhere_names(g, &self.state);
+        let st = self.state.borrow();
+        let layout = anywhere_layout(st.anywhere.len());
+        let rows = layout
+            .iter()
+            .map(|&r| match r {
+                AnywhereRow::Wear(i) => match st.saved_outfit(i) {
+                    Some(o) => Row::action(format!("Wear Outfit #{}", i + 1))
+                        .detail(format!("{} pieces", o.items.len()))
+                        .description("Change into this saved outfit right here. It stays saved."),
+                    None => Row::action(format!("Outfit #{} (Empty)", i + 1))
+                        .detail("--")
+                        .description("Save what you wear into this slot with the Save rows below."),
+                },
+                AnywhereRow::StashInHand => Row::action("Store Weapon in Hand")
+                    .detail(format!("{} stored", st.anywhere.len()))
+                    .description("Put the weapon you are holding away. Take it back any time, anywhere."),
+                AnywhereRow::StashAllBig => Row::action("Store All Big Guns")
+                    .detail(format!("max {MAX_ANYWHERE_WEAPONS}"))
+                    .description("Put all your long guns away. Pistols, melee and tools stay on you."),
+                AnywhereRow::Take(i) => {
+                    let w = &st.anywhere[i];
+                    Row::action(format!("Take {}", w.name))
+                        .detail(format!("{} rds", w.ammo))
+                        .description("Take this weapon back with its saved ammo. Kept across game sessions.")
+                }
+                AnywhereRow::Info => Row::action("No Weapons Stored")
+                    .detail("--")
+                    .description("Store the weapon in hand or all your big guns above."),
+                AnywhereRow::Save(i) => Row::action(format!("Save Current Outfit as #{}", i + 1))
+                    .detail(if st.saved_outfit(i).is_some() { "Overwrite" } else { "Empty" })
+                    .description("Save what you wear into this slot (shared with the car seat's outfits)."),
+            })
+            .collect();
+        drop(st);
+        self.anywhere_layout = layout;
+        rows
+    }
+
+    fn select_anywhere(&mut self, g: &Game<'_>, row: usize) -> Result<()> {
+        match self.anywhere_layout.get(row).copied() {
+            Some(AnywhereRow::Wear(i)) => wear_saved_outfit(g, &self.state, i, "from Inventory Anywhere"),
+            Some(AnywhereRow::Save(i)) => action_save_wardrobe_outfit(g, &self.state, i, true),
+            Some(AnywhereRow::StashInHand) => action_anywhere_stash_in_hand(g, &self.state),
+            Some(AnywhereRow::StashAllBig) => action_anywhere_store_all_big(g, &self.state),
+            Some(AnywhereRow::Take(i)) => action_anywhere_take(g, &self.state, i),
+            Some(AnywhereRow::Info) | None => Ok(()),
+        }
+    }
+
     fn target_category(&self, g: &Game<'_>) -> Option<(VehicleKey, VehicleCategory)> {
         let veh = resolve_target_vehicle(g, INTERACT_RADIUS_M)?;
         let cat = self.state.borrow_mut().detect_vehicle_category(g, &veh);
@@ -2856,7 +3196,7 @@ impl StashMenu {
                         None => String::from("Stand next to (or sit in) a vehicle to use it as a stash."),
                     },
                 ),
-                MainRow::ChangeOutfit => Row::submenu("Change Outfit (Saved #1-#3)")
+                MainRow::ChangeOutfit => Row::submenu("Change Outfit (#1-#3)")
                     .detail(format!(
                         "{} ready",
                         (0..MAX_SAVED_OUTFITS).filter(|&i| st.saved_outfit(i).is_some()).count()
@@ -2892,10 +3232,13 @@ impl StashMenu {
                         st.saved_outfits.iter().filter(|o| o.is_some()).count()
                     ))
                     .description("Save what you wear into slots #1-#3 (only away from vehicles). Cars let you change into them."),
+                MainRow::Anywhere => Row::submenu("Inventory Anywhere")
+                    .detail(format!("{} guns", st.anywhere.len()))
+                    .description("Your outfits #1-#3 and a weapon stash, anywhere, no vehicle needed (Alt+Y)."),
                 MainRow::VehicleMode => Row::action("Car Vehicle Mode")
                     .detail(st.vehicle_mode.label())
                     .description("For cars: toggle between No-Trunk / 2-Seaters (default) and All Vehicles with a passenger seat."),
-                MainRow::BlockPartner => Row::toggle("Block Partner While Car Stash Active", st.block_partner)
+                MainRow::BlockPartner => Row::toggle("Block Partner on the Seat", st.block_partner)
                     .description("Prevent your partner from boarding a car's passenger seat until you Clean Up Car."),
                 MainRow::PoliceSpot => Row::toggle("Police Spot Strapped Guns", st.police_spot_strapped)
                     .description("Nearby alert/searching police (<=22m) spot large firearms strapped to motorcycles & bicycles."),
@@ -2915,7 +3258,7 @@ impl StashMenu {
         let st = self.state.borrow();
         (0..MAX_SAVED_OUTFITS)
             .map(|idx| match st.saved_outfit(idx) {
-                Some(o) => Row::action(format!("Change into Saved Outfit #{}", idx + 1))
+                Some(o) => Row::action(format!("Change into Outfit #{}", idx + 1))
                     .detail(format!("{} pieces", o.items.len()))
                     .description("Wear this saved outfit from the passenger seat. It stays saved; nothing needs cleaning up."),
                 None => Row::action(format!("Saved Outfit #{} (Empty)", idx + 1))
@@ -3007,7 +3350,7 @@ impl StashMenu {
     fn build_strap_rows(&self, g: &Game<'_>) -> Vec<Row> {
         let Some((key, cat)) = self.target_category(g).filter(|(_, c)| *c != VehicleCategory::Car)
         else {
-            return alloc::vec![Row::action("Get On or Next to a Motorcycle or Bicycle")
+            return alloc::vec![Row::action("Get On or Next to a Bike")
                 .detail("N/A")
                 .description("Straps are on motorcycles (2) and bicycles (1).")];
         };
@@ -3037,6 +3380,7 @@ impl StashMenu {
             PAGE_WEAPONS => self.build_weapon_rows(g),
             PAGE_STRAPS => self.build_strap_rows(g),
             PAGE_WARDROBE => self.build_wardrobe_rows(g),
+            PAGE_ANYWHERE => self.build_anywhere_rows(g),
             _ => return,
         };
         if let Some(page) = menu.page_mut() {
@@ -3067,7 +3411,12 @@ impl StashMenu {
             }
             MainRow::Wardrobe => {
                 let rows = self.build_wardrobe_rows(g);
-                menu.push(Page::new(PAGE_WARDROBE, "Saved Outfits (Wardrobe)", rows));
+                menu.push(Page::new(PAGE_WARDROBE, "Wardrobe", rows));
+                return Ok(());
+            }
+            MainRow::Anywhere => {
+                let rows = self.build_anywhere_rows(g);
+                menu.push(Page::new(PAGE_ANYWHERE, "Inventory", rows));
                 return Ok(());
             }
             MainRow::StrapInHand => action_stash_current_weapon(g, &self.state)?,
@@ -3111,9 +3460,24 @@ impl StashMenu {
 
 impl MenuHandler for StashMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
-        self.state.borrow_mut().last_menu_refresh_ms = g.now_ms();
+        let anywhere = {
+            let mut st = self.state.borrow_mut();
+            st.last_menu_refresh_ms = g.now_ms();
+            st.menu_open = true;
+            core::mem::take(&mut st.open_anywhere)
+        };
+        if anywhere {
+            let rows = self.build_anywhere_rows(g);
+            return Ok(Page::new(PAGE_ANYWHERE, "Inventory", rows));
+        }
         let rows = self.build_main_rows(g);
-        Ok(Page::new(PAGE_MAIN, format!("Passenger Seat Stash v{MOD_VERSION}"), rows))
+        Ok(Page::new(PAGE_MAIN, format!("Seat Stash v{MOD_VERSION}"), rows))
+    }
+
+    fn closed(&mut self, _: &Game<'_>) {
+        let mut st = self.state.borrow_mut();
+        st.menu_open = false;
+        st.open_anywhere = false;
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
@@ -3129,7 +3493,7 @@ impl MenuHandler for StashMenu {
             }
             PAGE_WARDROBE => {
                 if row < MAX_SAVED_OUTFITS {
-                    action_save_wardrobe_outfit(g, &self.state, row)?;
+                    action_save_wardrobe_outfit(g, &self.state, row, false)?;
                 } else if row < MAX_SAVED_OUTFITS * 2 {
                     action_clear_wardrobe_outfit(g, &self.state, row - MAX_SAVED_OUTFITS)?;
                 }
@@ -3140,6 +3504,7 @@ impl MenuHandler for StashMenu {
                 Some(WeaponRow::Take(i)) => action_retrieve_stashed_weapon(g, &self.state, false, i)?,
                 Some(WeaponRow::Info) | None => {}
             },
+            PAGE_ANYWHERE => self.select_anywhere(g, row)?,
             PAGE_STRAPS => {
                 if row < MAX_STRAPS {
                     action_retrieve_stashed_weapon(g, &self.state, true, row)?;
@@ -3180,12 +3545,19 @@ fn register(m: &mut Mod) {
         state: Rc::clone(&state),
         main_layout: Vec::new(),
         weapon_layout: Vec::new(),
+        anywhere_layout: Vec::new(),
     });
 
     // Quick shortcut (Alt+S, auto-seeded into mods/viper_passenger_seat_stash.toml on start).
     let st_quick = Rc::clone(&state);
     m.action("seat_stash_quick", Chord::new(Key::S).alt(), move |g| {
         action_quick_shortcut(g, &st_quick)
+    });
+
+    // Inventory Anywhere (Alt+Y): the menu straight on that page.
+    let st_any = Rc::clone(&state);
+    m.action("inventory_anywhere", Chord::new(Key::Y).alt(), move |g| {
+        action_open_anywhere(g, &st_any)
     });
 
     // Startup: seed TOML keybind and restore persisted settings/outfits.
@@ -3423,9 +3795,53 @@ mod tests {
     fn toml_keybind_seeding_adds_default_without_overwriting_user_rebind() {
         let seeded = seed_missing_keybindings_toml("").expect("should seed missing key");
         assert!(seeded.contains("seat_stash_quick = \"Alt+S\""));
+        assert!(seeded.contains("inventory_anywhere = \"Alt+Y\""));
         assert_eq!(seed_missing_keybindings_toml(&seeded), None);
-        let custom = "[keys]\nmenu = \"F8\"\nseat_stash_quick = \"Ctrl+K\"\n";
+        let custom = "[keys]\nmenu = \"F8\"\nseat_stash_quick = \"Ctrl+K\"\ninventory_anywhere = \"Ctrl+J\"\n";
         assert_eq!(seed_missing_keybindings_toml(custom), None);
+        // A 0.2.3 toml (only the old key) gets the new one, and keeps the player's rebind.
+        let old = "[keys]\nseat_stash_quick = \"Ctrl+K\"\n";
+        let up = seed_missing_keybindings_toml(old).expect("adds inventory_anywhere");
+        assert!(up.contains("seat_stash_quick = \"Ctrl+K\""));
+        assert!(up.contains("inventory_anywhere = \"Alt+Y\""));
+    }
+
+    #[test]
+    fn inventory_anywhere_persists_and_lays_out_every_weapon() {
+        let mut store = MemStore::default();
+        let mut state = StashState::default();
+        state.anywhere = alloc::vec![weapon(1, WeaponSize::Large), weapon(2, WeaponSize::Small)];
+        state.save_to(&mut store);
+        let mut restored = StashState::default();
+        restored.load_from(&store);
+        let got: Vec<(u32, u32)> = restored.anywhere.iter().map(|w| (w.hash, w.ammo)).collect();
+        assert_eq!(got, alloc::vec![(0xABCD_0001, 30), (0xABCD_0002, 60)]);
+        // Names come from the game's catalog later.
+        assert!(restored.anywhere.iter().all(|w| w.name.is_empty()));
+
+        // Emptied: the key goes away.
+        restored.anywhere.clear();
+        restored.save_to(&mut store);
+        assert_eq!(store.get_str(KEY_ANYWHERE_WEAPONS), None);
+
+        // Junk and zero hashes are skipped.
+        let d = decode_anywhere("zz:1;0:5;00001234:7;;55");
+        assert_eq!(d.iter().map(|w| (w.hash, w.ammo)).collect::<Vec<_>>(), alloc::vec![(0x1234, 7)]);
+
+        // A duplicate kept by the game comes back out (the latest copy).
+        let mut list = alloc::vec![weapon(1, WeaponSize::Large), weapon(1, WeaponSize::Large)];
+        list[1].ammo = 99;
+        assert_eq!(take_back_anywhere(&mut list, 0xABCD_0001).map(|w| w.ammo), Some(99));
+        assert_eq!(list.len(), 1);
+        assert_eq!(take_back_anywhere(&mut list, 0x9999), None);
+
+        let empty = anywhere_layout(0);
+        assert_eq!(&empty[..3], &[AnywhereRow::Wear(0), AnywhereRow::Wear(1), AnywhereRow::Wear(2)]);
+        assert!(empty.contains(&AnywhereRow::Info));
+        assert!(empty.contains(&AnywhereRow::Save(2)));
+        let two = anywhere_layout(2);
+        assert!(two.contains(&AnywhereRow::Take(0)) && two.contains(&AnywhereRow::Take(1)));
+        assert!(!two.contains(&AnywhereRow::Take(2)) && !two.contains(&AnywhereRow::Info));
     }
 
 
@@ -3599,9 +4015,12 @@ mod tests {
     }
 
     #[test]
-    fn wardrobe_only_on_foot_and_no_bag_or_box_rows_anywhere() {
+    fn wardrobe_only_on_foot_and_inventory_anywhere_on_every_page() {
         let on_foot = main_layout(None);
         assert!(on_foot.contains(&MainRow::Wardrobe));
+        for cat in [None, Some(VehicleCategory::Car), Some(VehicleCategory::Motorcycle), Some(VehicleCategory::Bicycle)] {
+            assert!(main_layout(cat).contains(&MainRow::Anywhere), "Inventory Anywhere is everywhere");
+        }
         assert!(!on_foot.contains(&MainRow::ChangeOutfit));
 
         let car = main_layout(Some(VehicleCategory::Car));

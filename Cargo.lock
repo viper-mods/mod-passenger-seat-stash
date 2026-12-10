@@ -23,7 +23,7 @@ source = "git+https://github.com/viper-community/viper?rev=5b7217a2b0ff63ae8fddb
 
 [[package]]
 name = "viper-passenger-seat-stash"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "viper",
  "viper-rt",
