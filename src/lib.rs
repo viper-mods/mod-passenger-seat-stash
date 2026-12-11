@@ -65,7 +65,7 @@ viper::register!(register);
 // Constants & Verified GTA VI Engine Offsets
 // ---------------------------------------------------------------------------
 
-const MOD_VERSION: &str = "0.2.9";
+const MOD_VERSION: &str = "0.2.10";
 
 const JASON_MODEL: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
 const LUCIA_MODEL: Model = Model::from_hash(0x6B13_B6B4_3F95_9856);
