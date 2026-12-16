@@ -60,26 +60,34 @@ pub fn migrate(text: &str) -> Option<String> {
     Some(cfg.to_toml())
 }
 
-/// The binding an action has from now on, when it differs from the one this start's bindings were
-/// read from (`None` otherwise).
+/// The binding an action has from now on, ONLY when `embedded` was one of the old defaults that
+/// [`migrate`] has just moved away from (`None` otherwise).
 ///
 /// The launcher embeds the config into the game when it starts it, before this mod runs, so this
 /// start's keys come from the file as it was then. A key [`migrate`] has just moved would stay on
 /// its old default until the next start; with the binding returned here the action is registered
-/// on its new key at once.
-pub fn moved_binding(embedded: Option<&str>, now: Option<&str>) -> Option<Vec<Chord>> {
+/// on its new key at once. Any player-chosen binding (or `viper.toml` override) is never replaced,
+/// even if a stale `.toml` file exists elsewhere on disk.
+pub fn moved_binding(action: &str, embedded: Option<&str>, now: Option<&str>) -> Option<Vec<Chord>> {
     let (was, now) = (embedded?.trim(), now?.trim());
-    if was.eq_ignore_ascii_case(now) {
+    if !is_old_default(action, was) {
+        return None;
+    }
+    if was.eq_ignore_ascii_case(now) || same_binding(was, now) {
         return None;
     }
     parse_bindings(now).ok()
 }
 
-/// `action`'s binding from now on: the migrated file's, else the one this start was given.
+/// `action`'s binding from now on: the migrated file's when [`moved_binding`] moved an old
+/// default on this start, else the one this start was given.
 pub fn key_now<'a>(m: &'a Mod, cfg: Option<&'a Config>, action: &str) -> Option<&'a str> {
-    match cfg {
-        Some(c) => c.get(&format!("keys.{action}")),
-        None => m.key_setting(action),
+    let embedded = m.key_setting(action);
+    let now = cfg.and_then(|c| c.get(&format!("keys.{action}")));
+    if moved_binding(action, embedded, now).is_some() {
+        now
+    } else {
+        embedded
     }
 }
 
@@ -92,7 +100,7 @@ where
     F: FnMut(&Game<'_>) -> viper::Result<()> + 'static,
 {
     let now = cfg.and_then(|c| c.get(&format!("keys.{action}")));
-    match moved_binding(m.key_setting(action), now) {
+    match moved_binding(action, m.key_setting(action), now) {
         Some(chords) => {
             viper::log!(
                 "passenger-seat-stash: `{action}` moved from {} to {} (the old default)",
@@ -151,6 +159,7 @@ mod file {
     use viper_rt::config::Config;
     use viper_rt::sys::{self, WidePath};
 
+    const DLL_REL: &str = "mods\\viper_passenger_seat_stash.dll";
     const TOML_REL: &str = "mods\\viper_passenger_seat_stash.toml";
     const MAX: usize = 64 * 1024;
 
@@ -175,29 +184,33 @@ mod file {
         out
     }
 
+    fn dll_path(base: &str) -> WidePath {
+        WidePath::join(&[], &alloc::format!("{base}\\{DLL_REL}"))
+    }
+
     fn path(base: &str) -> WidePath {
         WidePath::join(&[], &alloc::format!("{base}\\{TOML_REL}"))
     }
 
-    /// Runs [`super::migrate`] on the config in each base folder that has one, and returns the
-    /// first one afterwards (the game folder's, which the launcher writes).
+    /// Runs [`super::migrate`] on the config in each base folder that actually contains this
+    /// mod's DLL, and returns the migrated config ONLY when a migration happened on this start
+    /// (`None` on normal launches so the launcher-embedded bindings are always authoritative).
     pub fn load_and_migrate() -> Option<Config> {
-        let mut first = None;
+        let mut migrated = None;
         for base in base_dirs() {
+            if sys::file_attributes(&dll_path(&base)).is_none() {
+                continue;
+            }
             let p = path(&base);
             let Some(text) = sys::read_file(&p, MAX).and_then(|b| String::from_utf8(b).ok()) else { continue };
-            let text = match super::migrate(&text) {
-                Some(new) => {
-                    if !sys::write_file_atomic(&p, new.as_bytes()) {
-                        viper::log!("passenger-seat-stash: could not write {TOML_REL}");
-                    }
-                    new
+            if let Some(new) = super::migrate(&text) {
+                if !sys::write_file_atomic(&p, new.as_bytes()) {
+                    viper::log!("passenger-seat-stash: could not write {TOML_REL}");
                 }
-                None => text,
-            };
-            first.get_or_insert(text);
+                migrated.get_or_insert(new);
+            }
         }
-        first.map(|t| Config::parse(&t).0)
+        migrated.map(|t| Config::parse(&t).0)
     }
 }
 
@@ -236,12 +249,34 @@ mod tests {
                 continue;
             }
             assert_eq!(cfg.get(&k), Some(*new), "{action}");
-            assert_eq!(moved_binding(was.get(&k), cfg.get(&k)), Some(parse_bindings(new).unwrap()), "{action} binds now");
+            assert_eq!(moved_binding(action, was.get(&k), cfg.get(&k)), Some(parse_bindings(new).unwrap()), "{action} binds now");
         }
         assert_eq!(cfg.get("keys.menu"), Some("F7"), "the menu key is the launcher's");
         assert_eq!(cfg.get("mod.some_setting"), Some("true"), "other settings stay");
         assert_eq!(migrate(&text), None, "it runs once");
-        assert_eq!(moved_binding(cfg.get("keys.menu"), cfg.get("keys.menu")), None);
+        assert_eq!(moved_binding("menu", cfg.get("keys.menu"), cfg.get("keys.menu")), None);
+    }
+
+    #[test]
+    fn custom_rebinds_are_never_hijacked_by_stale_disk_defaults() {
+        // Player rebound menu=F8, seat_stash_quick=4, inventory_anywhere=5 in VIper Launcher,
+        // while a stale toml in another folder (e.g. runtime exe_dir/mods) still has Numpad3/Numpad9.
+        assert_eq!(moved_binding("seat_stash_quick", Some("4"), Some("Numpad3")), None);
+        assert_eq!(moved_binding("inventory_anywhere", Some("5"), Some("Numpad9")), None);
+        // Unbound ("none") and chord rebinds also stay untouched.
+        assert_eq!(moved_binding("seat_stash_quick", Some("none"), Some("Numpad3")), None);
+        assert_eq!(moved_binding("seat_stash_quick", Some("Ctrl+K"), Some("Numpad3")), None);
+        // A global viper.toml override also stays untouched.
+        assert_eq!(moved_binding("seat_stash_quick", Some("F6"), Some("Numpad3")), None);
+        // Only an actual legacy default (Alt+S / Alt+Y) moves on its migration start.
+        assert_eq!(
+            moved_binding("seat_stash_quick", Some("Alt+S"), Some("Numpad3")),
+            Some(parse_bindings("Numpad3").unwrap())
+        );
+        assert_eq!(
+            moved_binding("inventory_anywhere", Some("alt+y"), Some("Numpad9")),
+            Some(parse_bindings("Numpad9").unwrap())
+        );
     }
 
     #[test]

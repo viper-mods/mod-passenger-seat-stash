@@ -65,7 +65,7 @@ viper::register!(register);
 // Constants & Verified GTA VI Engine Offsets
 // ---------------------------------------------------------------------------
 
-const MOD_VERSION: &str = "0.2.10";
+const MOD_VERSION: &str = "0.2.12";
 
 const JASON_MODEL: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
 const LUCIA_MODEL: Model = Model::from_hash(0x6B13_B6B4_3F95_9856);
@@ -1090,8 +1090,8 @@ fn seed_keybindings_in_dir(base_dir: &[u16]) {
     if base_dir.is_empty() {
         return;
     }
-    let mods_dir = sys::WidePath::join(&[base_dir], "mods");
-    if sys::file_attributes(&mods_dir).is_none() {
+    let dll_path = sys::WidePath::join(&[base_dir], "mods\\viper_passenger_seat_stash.dll");
+    if sys::file_attributes(&dll_path).is_none() {
         return;
     }
     let toml_path = sys::WidePath::join(&[base_dir], "mods\\viper_passenger_seat_stash.toml");
@@ -1110,10 +1110,7 @@ fn ensure_launcher_keybindings_seeded() {
     }
     seed_keybindings_in_dir(&dir);
     if let Some(parent) = parent_wide_dir(&dir) {
-        let parent_dll = sys::WidePath::join(&[&parent], "mods\\viper_passenger_seat_stash.dll");
-        if sys::file_attributes(&parent_dll).is_some() {
-            seed_keybindings_in_dir(&parent);
-        }
+        seed_keybindings_in_dir(&parent);
     }
 }
 
@@ -4303,6 +4300,22 @@ mod tests {
         assert_eq!(seed_missing_keybindings_toml(&seeded), None);
         let custom = "[mod]\nquick_controller = false\nquick_hold_button = \"RB\"\nquick_swap_triggers = true\n\n[keys]\nmenu = \"F8\"\nseat_stash_quick = \"Ctrl+K\"\ninventory_anywhere = \"Ctrl+J\"\n";
         assert_eq!(seed_missing_keybindings_toml(custom), None, "player settings and rebinds stay");
+        // Player rebound to F8 / 4 / 5 (or unbound with "none"): seeding and migration never restore Numpad3/Numpad9.
+        let rebound = "[keys]\nmenu = \"F8\"\nseat_stash_quick = \"4\"\ninventory_anywhere = \"5\"\n";
+        let rebound_seeded = seed_missing_keybindings_toml(rebound).expect("adds [mod] defaults only");
+        let (cfg, _) = Config::parse(&rebound_seeded);
+        assert_eq!(cfg.get("keys.menu"), Some("F8"));
+        assert_eq!(cfg.get("keys.seat_stash_quick"), Some("4"));
+        assert_eq!(cfg.get("keys.inventory_anywhere"), Some("5"));
+        let migrated = hotkeys::migrate(&rebound_seeded).expect("stamps keys_version once");
+        let (mcfg, _) = Config::parse(&migrated);
+        assert_eq!(mcfg.get("keys.seat_stash_quick"), Some("4"));
+        assert_eq!(mcfg.get("keys.inventory_anywhere"), Some("5"));
+        assert_eq!(hotkeys::moved_binding("seat_stash_quick", Some("4"), Some("Numpad3")), None);
+        assert_eq!(hotkeys::moved_binding("inventory_anywhere", Some("5"), Some("Numpad9")), None);
+        // Explicit "none" stays unbound too.
+        let unbound = "[keys]\nmenu = \"F8\"\nseat_stash_quick = \"none\"\ninventory_anywhere = \"none\"\n[mod]\nquick_controller = true\nquick_hold_button = \"LB\"\nquick_swap_triggers = false\n";
+        assert_eq!(seed_missing_keybindings_toml(unbound), None);
         // A 0.2.3 toml (only the old key) gets the new one, and keeps the player's rebind.
         let old = "[keys]\nseat_stash_quick = \"Ctrl+K\"\n";
         let up = seed_missing_keybindings_toml(old).expect("adds inventory_anywhere");
