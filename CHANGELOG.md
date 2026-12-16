@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.12
+
+- **Fixed: rebound hotkeys no longer revert to `Numpad3` / `Numpad9`.** When running under a
+  runtime whose folder has its own `mods/` directory (such as LARP or a `.viper-rt-*` folder),
+  startup keybind seeding previously wrote a stale `mods/viper_passenger_seat_stash.toml` with
+  default `Numpad3` / `Numpad9` into that runtime folder, and the one-time legacy key migration
+  (`hotkeys::moved_binding`) treated any mismatch against that stale file as a migration —
+  silently overriding player-rebound keys (such as `4` / `5` or `none`) back to `Numpad3` /
+  `Numpad9`. Both seeding and migration now require `mods/viper_passenger_seat_stash.dll` in the
+  target folder, and `moved_binding` only applies when the embedded binding is genuinely one of
+  the pre-0.2.5 defaults (`Alt+S` / `Alt+Y`).
+
 ## v0.2.11
 
 - **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,
